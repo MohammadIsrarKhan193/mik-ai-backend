@@ -1,6 +1,6 @@
 // ============================================================
-//  MÎK AI — index.js  v5.0
-//  Google Auth + Groq AI + MongoDB + Web Search + STREAMING
+//  MÎK AI — index.js  v5.1
+//  Reliability & Error Handling Update
 //  Built by Mohammad Israr Khan (Afghanistan) 🪐
 // ============================================================
 
@@ -23,11 +23,23 @@ app.use(express.static("public"));
 
 const groq = new Groq({ apiKey: process.env.GROQ_API_KEY });
 
+// ── T4: Structured logger ─────────────────────────────────────
+const log = {
+  info:    (tag, msg, meta={}) => console.log(`[${new Date().toISOString()}] ✅ [${tag}] ${msg}`, Object.keys(meta).length ? meta : ""),
+  warn:    (tag, msg, meta={}) => console.warn(`[${new Date().toISOString()}] ⚠️  [${tag}] ${msg}`, Object.keys(meta).length ? meta : ""),
+  error:   (tag, msg, meta={}) => console.error(`[${new Date().toISOString()}] ❌ [${tag}] ${msg}`, Object.keys(meta).length ? meta : ""),
+  request: (tag, uid, mode)    => console.log(`[${new Date().toISOString()}] 📨 [${tag}] uid=${uid} mode=${mode}`),
+  success: (tag, uid, tokens)  => console.log(`[${new Date().toISOString()}] ✨ [${tag}] uid=${uid} tokens≈${tokens}`),
+};
+
 if (process.env.MONGO_URI) {
   mongoose.connect(process.env.MONGO_URI)
-    .then(() => console.log("✅ MongoDB connected"))
-    .catch(e  => console.error("❌ MongoDB:", e.message));
+    .then(() => log.info("DB", "MongoDB connected"))
+    .catch(e  => log.error("DB", "MongoDB failed", { error: e.message }));
 }
+
+mongoose.connection.on("disconnected", () => log.warn("DB", "MongoDB disconnected"));
+mongoose.connection.on("reconnected",  () => log.info("DB", "MongoDB reconnected"));
 
 const Chat = mongoose.model("Chat", new mongoose.Schema({
   uid:          { type: String, required: true, index: true },
@@ -36,6 +48,7 @@ const Chat = mongoose.model("Chat", new mongoose.Schema({
   messages:     [{ role: { type: String, enum: ["user","assistant"] }, content: String, _id: false }],
   lastMessage:  String,
   messageCount: { type: Number, default: 0 },
+  pinned:       { type: Boolean, default: false },
   createdAt:    { type: Date, default: Date.now },
   updatedAt:    { type: Date, default: Date.now },
 }));
@@ -50,48 +63,83 @@ const UserStats = mongoose.model("UserStats", new mongoose.Schema({
 const JWT_SECRET  = process.env.JWT_SECRET  || "mik-ai-secret-change-me";
 const JWT_EXPIRES = process.env.JWT_EXPIRES || "7d";
 
+// ── T1: Groq timeout wrapper ──────────────────────────────────
+const GROQ_TIMEOUT_MS = 55000; // 55s — safely under Render's 60s limit
+
+function withTimeout(promise, ms, label) {
+  return new Promise((resolve, reject) => {
+    const t = setTimeout(() => {
+      log.warn("TIMEOUT", `${label} timed out after ${ms}ms`);
+      reject(new Error(`${label} timed out after ${ms / 1000}s`));
+    }, ms);
+    promise.then(
+      (v) => { clearTimeout(t); resolve(v); },
+      (e) => { clearTimeout(t); reject(e); }
+    );
+  });
+}
+
+// ── T6: Safe res.end() — never double-end ────────────────────
+function safeEnd(res) {
+  try { if (!res.writableEnded) res.end(); } catch (_) {}
+}
+
+function safeWrite(res, obj) {
+  try {
+    if (!res.writableEnded) res.write(`data: ${JSON.stringify(obj)}\n\n`);
+  } catch (_) {}
+}
+
+// ── Auth middleware ───────────────────────────────────────────
 function requireAuth(req, res, next) {
   const h = req.headers.authorization;
   if (!h?.startsWith("Bearer ")) return res.status(401).json({ message: "Missing token." });
-  try { req.user = jwt.verify(h.slice(7), JWT_SECRET); next(); }
-  catch { return res.status(401).json({ message: "Token invalid." }); }
+  try {
+    req.user = jwt.verify(h.slice(7), JWT_SECRET);
+    next();
+  } catch (err) {
+    // T1: distinguish expired vs invalid
+    const msg = err.name === "TokenExpiredError" ? "Token expired." : "Token invalid.";
+    return res.status(401).json({ message: msg });
+  }
 }
 
 // ── Health ────────────────────────────────────────────────────
-app.get("/health", (_,res) => res.json({ status: "🪐 MÎK AI live", version: "5.0.0" }));
+app.get("/health", (_, res) => res.json({
+  status: "🪐 MÎK AI live",
+  version: "5.1.0",
+  db: mongoose.connection.readyState === 1 ? "connected" : "disconnected",
+  uptime: Math.floor(process.uptime()) + "s",
+}));
 
-// ── Web Search (DuckDuckGo - FREE) ────────────────────────────
+// ── T2: Web Search with timeout ───────────────────────────────
 async function webSearch(query) {
   try {
     const url = `https://api.duckduckgo.com/?q=${encodeURIComponent(query)}&format=json&no_html=1&skip_disambig=1`;
-    const response = await fetch(url);
+
+    // T2: Hard 8s timeout on search so it never blocks the AI call
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 8000);
+
+    const response = await fetch(url, { signal: controller.signal });
+    clearTimeout(timer);
     const data = await response.json();
 
     let results = [];
-
-    if (data.AbstractText) {
-      results.push(`📖 ${data.AbstractText}`);
-    }
-
-    if (data.RelatedTopics && data.RelatedTopics.length > 0) {
-      const topics = data.RelatedTopics
-        .filter(t => t.Text)
-        .slice(0, 4)
-        .map(t => `• ${t.Text}`);
+    if (data.Answer)       results.push(`✅ ${data.Answer}`);
+    if (data.AbstractText) results.push(`📖 ${data.AbstractText}`);
+    if (data.RelatedTopics?.length) {
+      const topics = data.RelatedTopics.filter(t => t.Text).slice(0, 4).map(t => `• ${t.Text}`);
       results = results.concat(topics);
-    }
-
-    if (data.Answer) {
-      results.unshift(`✅ ${data.Answer}`);
     }
 
     if (results.length === 0) {
       return `No direct results found for "${query}". Here's what I know from my training:`;
     }
-
     return `🌐 Web Search Results for "${query}":\n\n${results.join('\n\n')}`;
   } catch (err) {
-    console.error("Search error:", err.message);
+    // T2: Search failure is non-fatal — fall back to AI-only response
+    log.warn("SEARCH", "Web search failed, proceeding without results", { error: err.message });
     return null;
   }
 }
@@ -111,6 +159,31 @@ function getSystemPrompt(mode, language) {
     search:  `You are MÎK AI with web search capability. Analyze the search results provided and give a comprehensive, well-structured answer. Cite sources when available. Be accurate and helpful.${langNote}`,
   };
   return prompts[mode] || prompts.general;
+}
+
+// ── T6: Save chat to MongoDB — isolated so it never blocks the response ──
+async function saveChat({ uid, chatId, mode, userMessage, assistantReply }) {
+  if (mongoose.connection.readyState !== 1) return null;
+  try {
+    let chat = chatId ? await Chat.findOne({ _id: chatId, uid }) : null;
+    if (!chat) chat = new Chat({ uid, mode, title: userMessage.slice(0, 60) });
+    chat.messages.push({ role: "user",      content: userMessage });
+    chat.messages.push({ role: "assistant", content: assistantReply });
+    chat.lastMessage  = assistantReply.slice(0, 100);
+    chat.messageCount = chat.messages.length;
+    chat.updatedAt    = new Date();
+    await chat.save();
+    await UserStats.findOneAndUpdate(
+      { uid },
+      { $inc: { totalMessages: 1 }, $set: { lastSeen: new Date() } },
+      { upsert: true }
+    );
+    return chat._id;
+  } catch (err) {
+    // T6: DB save failure is non-fatal — user still gets their response
+    log.error("DB", "Chat save failed", { error: err.message, uid });
+    return chatId || null;
+  }
 }
 
 // ── Auth ──────────────────────────────────────────────────────
@@ -134,31 +207,34 @@ app.post("/auth/google", async (req, res) => {
         { upsert: true }
       );
     }
-    console.log("✅ Auth:", user.email);
+    log.info("AUTH", `Login: ${user.email}`);
     return res.json({ success: true, token, user });
-  } catch(err) {
-    console.error("Auth error:", err.message);
+  } catch (err) {
+    log.error("AUTH", "Google auth failed", { error: err.message });
     return res.status(401).json({ message: "Invalid token: " + err.message });
   }
 });
 
 app.get("/me", requireAuth, (req, res) => res.json({ user: req.user }));
 
-// ── Chat (Non-Streaming, kept for compatibility) ──────────────
+// ── Chat (Non-Streaming fallback) ────────────────────────────
 app.post("/chat", requireAuth, async (req, res) => {
   const { message, mode = "general", chatId, history = [], language = "english", imageBase64 } = req.body;
   if (!message) return res.status(400).json({ message: "message required." });
+
+  // T4: Log request start
+  log.request("CHAT", req.user.uid, mode);
 
   try {
     let contextMessage = message;
     let useMode = mode;
 
-    if (mode === 'search') {
+    if (mode === "search") {
       const searchResults = await webSearch(message);
       if (searchResults) {
-        contextMessage = `${searchResults}\n\nBased on these search results, please provide a comprehensive answer to: "${message}"`;
+        contextMessage = `${searchResults}\n\nBased on these search results, please answer: "${message}"`;
       }
-      useMode = 'search';
+      useMode = "search";
     }
 
     const messagesArr = [
@@ -171,7 +247,7 @@ app.post("/chat", requireAuth, async (req, res) => {
         role: "user",
         content: [
           { type: "image_url", image_url: { url: `data:image/jpeg;base64,${imageBase64}` } },
-          { type: "text", text: message || "What do you see in this image? Describe it in detail." }
+          { type: "text", text: message || "Describe this image in detail." }
         ]
       });
     } else {
@@ -182,169 +258,197 @@ app.post("/chat", requireAuth, async (req, res) => {
       ? "meta-llama/llama-4-scout-17b-16e-instruct"
       : "llama-3.3-70b-versatile";
 
-    const completion = await groq.chat.completions.create({
-      model,
-      messages: messagesArr,
-      max_tokens: 1500,
-      temperature: 0.7,
+    // T1/T2: Wrap Groq call with timeout
+    const completion = await withTimeout(
+      groq.chat.completions.create({ model, messages: messagesArr, max_tokens: 1500, temperature: 0.7 }),
+      GROQ_TIMEOUT_MS,
+      "Groq /chat"
+    );
+
+    const reply = completion.choices[0]?.message?.content?.trim() || "I couldn't generate a response. Please try again.";
+
+    // T4: Log success
+    log.success("CHAT", req.user.uid, reply.length);
+
+    const savedChatId = await saveChat({
+      uid: req.user.uid, chatId, mode,
+      userMessage: message, assistantReply: reply,
     });
 
-    const reply = completion.choices[0]?.message?.content || "No response.";
+    return res.json({ reply, chatId: savedChatId?.toString() });
 
-    let savedChatId = chatId;
-    if (mongoose.connection.readyState === 1) {
-      let chat = chatId ? await Chat.findOne({ _id: chatId, uid: req.user.uid }) : null;
-      if (!chat) chat = new Chat({ uid: req.user.uid, mode, title: message.slice(0, 60) });
-      chat.messages.push({ role: "user", content: message });
-      chat.messages.push({ role: "assistant", content: reply });
-      chat.lastMessage  = reply.slice(0, 100);
-      chat.messageCount = chat.messages.length;
-      chat.updatedAt    = new Date();
-      await chat.save();
-      savedChatId = chat._id;
-      await UserStats.findOneAndUpdate(
-        { uid: req.user.uid },
-        { $inc: { totalMessages: 1 }, $set: { lastSeen: new Date() } }
-      );
+  } catch (err) {
+    // T1: Specific error messages for different failure types
+    log.error("CHAT", "Request failed", { error: err.message, uid: req.user.uid });
+    if (err.message.includes("timed out")) {
+      return res.status(504).json({ message: "AI is taking too long. Please try again." });
     }
-
-    return res.json({ reply, chatId: savedChatId });
-  } catch(err) {
-    console.error("Groq error:", err.message);
-    return res.status(500).json({ message: "AI error: " + err.message });
+    if (err.status === 429) {
+      return res.status(429).json({ message: "Too many requests. Please wait a moment." });
+    }
+    return res.status(500).json({ message: "AI error. Please try again." });
   }
 });
 
-// ── Chat Streaming ─────────────────────────────────────────────
-// Flutter sends: POST /chat/stream with same body as /chat
-// Server responds with SSE: data: {"token":"..."}\n\n
-// Final event:   data: {"done":true,"chatId":"..."}\n\n
+// ── Chat Streaming ────────────────────────────────────────────
 app.post("/chat/stream", requireAuth, async (req, res) => {
   const { message, mode = "general", chatId, history = [], language = "english", imageBase64 } = req.body;
   if (!message) return res.status(400).json({ message: "message required." });
+
+  // T4: Log stream request start
+  log.request("STREAM", req.user.uid, mode);
 
   // SSE headers
   res.setHeader("Content-Type", "text/event-stream");
   res.setHeader("Cache-Control", "no-cache");
   res.setHeader("Connection", "keep-alive");
-  res.setHeader("X-Accel-Buffering", "no"); // important for Render/nginx
+  res.setHeader("X-Accel-Buffering", "no");
   res.flushHeaders();
 
-  const send = (obj) => {
-    res.write(`data: ${JSON.stringify(obj)}\n\n`);
-  };
+  // T5: Track if client disconnected
+  let clientGone = false;
+  req.on("close", () => {
+    clientGone = true;
+    log.warn("STREAM", "Client disconnected early", { uid: req.user.uid });
+  });
+
+  // T2: Overall stream timeout — if nothing happens in 55s, abort cleanly
+  const streamTimeout = setTimeout(() => {
+    if (!clientGone) {
+      log.warn("STREAM", "Stream timeout reached", { uid: req.user.uid });
+      safeWrite(res, { error: "Response timed out. Please try again." });
+      safeEnd(res);
+    }
+  }, GROQ_TIMEOUT_MS);
 
   try {
     let contextMessage = message;
     let useMode = mode;
 
-    if (mode === 'search') {
+    if (mode === "search") {
       const searchResults = await webSearch(message);
       if (searchResults) {
-        contextMessage = `${searchResults}\n\nBased on these search results, please provide a comprehensive answer to: "${message}"`;
+        contextMessage = `${searchResults}\n\nBased on these search results, please answer: "${message}"`;
       }
-      useMode = 'search';
+      useMode = "search";
     }
+
+    // Check if client already left during search
+    if (clientGone) { clearTimeout(streamTimeout); return; }
 
     const messagesArr = [
       { role: "system", content: getSystemPrompt(useMode, language) },
       ...history.slice(-10),
     ];
 
-    // Vision does NOT support streaming on Groq — fallback to non-streaming
+    // ── Vision (non-streaming) ────────────────────────────────
     if (imageBase64) {
       messagesArr.push({
         role: "user",
         content: [
           { type: "image_url", image_url: { url: `data:image/jpeg;base64,${imageBase64}` } },
-          { type: "text", text: message || "What do you see in this image? Describe it in detail." }
+          { type: "text", text: message || "Describe this image in detail." }
         ]
       });
 
-      const completion = await groq.chat.completions.create({
-        model: "meta-llama/llama-4-scout-17b-16e-instruct",
-        messages: messagesArr,
-        max_tokens: 1500,
-        temperature: 0.7,
-      });
+      // T1: Vision call with timeout
+      const completion = await withTimeout(
+        groq.chat.completions.create({
+          model: "meta-llama/llama-4-scout-17b-16e-instruct",
+          messages: messagesArr,
+          max_tokens: 1500,
+          temperature: 0.7,
+        }),
+        GROQ_TIMEOUT_MS,
+        "Groq vision"
+      );
 
-      const reply = completion.choices[0]?.message?.content || "No response.";
+      if (clientGone) { clearTimeout(streamTimeout); return; }
 
-      // Stream the full reply word by word so UI still animates
-      const words = reply.split(' ');
+      const reply = completion.choices[0]?.message?.content?.trim() || "Could not analyze image.";
+
+      // Stream word-by-word so UI animates
+      const words = reply.split(" ");
       for (const word of words) {
-        send({ token: word + ' ' });
-        await new Promise(r => setTimeout(r, 15));
+        if (clientGone) break;
+        safeWrite(res, { token: word + " " });
+        await new Promise(r => setTimeout(r, 12));
       }
 
-      let savedChatId = chatId;
-      if (mongoose.connection.readyState === 1) {
-        let chat = chatId ? await Chat.findOne({ _id: chatId, uid: req.user.uid }) : null;
-        if (!chat) chat = new Chat({ uid: req.user.uid, mode, title: message.slice(0, 60) });
-        chat.messages.push({ role: "user", content: message });
-        chat.messages.push({ role: "assistant", content: reply });
-        chat.lastMessage  = reply.slice(0, 100);
-        chat.messageCount = chat.messages.length;
-        chat.updatedAt    = new Date();
-        await chat.save();
-        savedChatId = chat._id;
-        await UserStats.findOneAndUpdate(
-          { uid: req.user.uid },
-          { $inc: { totalMessages: 1 }, $set: { lastSeen: new Date() } }
-        );
-      }
+      clearTimeout(streamTimeout);
 
-      send({ done: true, chatId: savedChatId?.toString() });
-      res.end();
+      if (!clientGone) {
+        const savedChatId = await saveChat({
+          uid: req.user.uid, chatId, mode,
+          userMessage: message, assistantReply: reply,
+        });
+        log.success("STREAM/VISION", req.user.uid, reply.length);
+        safeWrite(res, { done: true, chatId: savedChatId?.toString() });
+      }
+      safeEnd(res);
       return;
     }
 
-    // Normal streaming with Groq
+    // ── Normal streaming ──────────────────────────────────────
     messagesArr.push({ role: "user", content: contextMessage });
 
-    const stream = await groq.chat.completions.create({
-      model: "llama-3.3-70b-versatile",
-      messages: messagesArr,
-      max_tokens: 1500,
-      temperature: 0.7,
-      stream: true,
-    });
+    // T3: Wrap stream creation with timeout
+    const stream = await withTimeout(
+      groq.chat.completions.create({
+        model: "llama-3.3-70b-versatile",
+        messages: messagesArr,
+        max_tokens: 1500,
+        temperature: 0.7,
+        stream: true,
+      }),
+      15000, // 15s just for stream to START — then we read chunk by chunk
+      "Groq stream start"
+    );
 
     let fullReply = "";
 
+    // T3: Read chunks safely
     for await (const chunk of stream) {
-      const token = chunk.choices[0]?.delta?.content || "";
+      // T5: Stop if client left
+      if (clientGone) {
+        log.warn("STREAM", "Aborting stream — client gone", { uid: req.user.uid });
+        break;
+      }
+      const token = chunk.choices[0]?.delta?.content;
       if (token) {
         fullReply += token;
-        send({ token });
+        safeWrite(res, { token });
       }
     }
 
-    // Save to MongoDB after stream ends
-    let savedChatId = chatId;
-    if (mongoose.connection.readyState === 1) {
-      let chat = chatId ? await Chat.findOne({ _id: chatId, uid: req.user.uid }) : null;
-      if (!chat) chat = new Chat({ uid: req.user.uid, mode, title: message.slice(0, 60) });
-      chat.messages.push({ role: "user", content: message });
-      chat.messages.push({ role: "assistant", content: fullReply });
-      chat.lastMessage  = fullReply.slice(0, 100);
-      chat.messageCount = chat.messages.length;
-      chat.updatedAt    = new Date();
-      await chat.save();
-      savedChatId = chat._id;
-      await UserStats.findOneAndUpdate(
-        { uid: req.user.uid },
-        { $inc: { totalMessages: 1 }, $set: { lastSeen: new Date() } }
-      );
-    }
+    clearTimeout(streamTimeout);
 
-    send({ done: true, chatId: savedChatId?.toString() });
-    res.end();
+    if (!clientGone) {
+      const reply = fullReply.trim() || "I couldn't generate a response. Please try again.";
+      const savedChatId = await saveChat({
+        uid: req.user.uid, chatId, mode,
+        userMessage: message, assistantReply: reply,
+      });
+      log.success("STREAM", req.user.uid, reply.length);
+      safeWrite(res, { done: true, chatId: savedChatId?.toString() });
+    }
+    safeEnd(res);
 
   } catch (err) {
-    console.error("Stream error:", err.message);
-    send({ error: "AI error: " + err.message });
-    res.end();
+    clearTimeout(streamTimeout);
+    log.error("STREAM", "Stream failed", { error: err.message, uid: req.user.uid });
+
+    // T5: Send clean user-friendly error, never crash
+    if (!clientGone) {
+      if (err.message.includes("timed out")) {
+        safeWrite(res, { error: "AI is taking too long. Please try again." });
+      } else if (err.status === 429) {
+        safeWrite(res, { error: "Too many requests. Please wait a moment." });
+      } else {
+        safeWrite(res, { error: "Connection failed. Please try again." });
+      }
+    }
+    safeEnd(res);
   }
 });
 
@@ -360,37 +464,27 @@ app.get("/history", requireAuth, async (req, res) => {
     ]);
     const daysActive = stats?.firstSeen
       ? Math.max(1, Math.ceil((Date.now() - new Date(stats.firstSeen)) / 86400000)) : 1;
-    return res.json({ history, stats: { totalChats: history.length, totalMessages: stats?.totalMessages || 0, daysActive } });
-  } catch(err) { return res.status(500).json({ message: err.message }); }
+    return res.json({
+      history,
+      stats: { totalChats: history.length, totalMessages: stats?.totalMessages || 0, daysActive }
+    });
+  } catch (err) {
+    log.error("HISTORY", "Fetch failed", { error: err.message });
+    return res.status(500).json({ message: "Could not load history." });
+  }
 });
 
 app.get("/history/:id", requireAuth, async (req, res) => {
   try {
     const chat = await Chat.findOne({ _id: req.params.id, uid: req.user.uid });
-    if (!chat) return res.status(404).json({ message: "Not found." });
+    if (!chat) return res.status(404).json({ message: "Chat not found." });
     return res.json({ chat });
-  } catch(err) { return res.status(500).json({ message: err.message }); }
+  } catch (err) {
+    log.error("HISTORY", "Fetch single failed", { error: err.message });
+    return res.status(500).json({ message: "Could not load chat." });
+  }
 });
 
 app.delete("/history/:id", requireAuth, async (req, res) => {
   try {
-    await Chat.deleteOne({ _id: req.params.id, uid: req.user.uid });
-    return res.json({ success: true });
-  } catch(err) { return res.status(500).json({ message: err.message }); }
-});
-
-app.listen(PORT, () => {
-  console.log(`🪐 MÎK AI v5.0 on port ${PORT}`);
-
-  // ── Keep Render alive (ping every 14 mins) ──────────────────
-  // Render free tier sleeps after 15 mins of inactivity
-  setInterval(async () => {
-    try {
-      const url = process.env.RENDER_EXTERNAL_URL || `http://localhost:${PORT}`;
-      await fetch(`${url}/health`);
-      console.log('✅ Keep-alive ping sent');
-    } catch (e) {
-      console.log('Keep-alive ping failed:', e.message);
-    }
-  }, 14 * 60 * 1000); // every 14 minutes
-});
+    await Chat.deleteOne({ _id: req.params.id, uid: req.user.
