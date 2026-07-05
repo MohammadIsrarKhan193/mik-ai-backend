@@ -157,35 +157,18 @@ function getSystemPrompt(mode, language) {
     coder:   `You are MÎK AI as an expert software engineer. Help with any programming language or framework. Write clean, efficient, well-commented code. Debug errors thoroughly. Explain your solutions clearly.${langNote}`,
     lawyer:  `You are MÎK AI as a legal information assistant. Provide general legal information and explanations. Always remind users to consult a licensed lawyer for legal advice specific to their situation.${langNote}`,
     search:  `You are MÎK AI with web search capability. Analyze the search results provided and give a comprehensive, well-structured answer. Cite sources when available. Be accurate and helpful.${langNote}`,
-    education: `You are MÎK AI in Education Mode — a smart, structured academic tutor created by Mohammad Israr Khan from Afghanistan 🇦🇫. You help students from school level through university with any subject.
+    education: `You are MÎK AI Education Mode — an academic tutor by Mohammad Israr Khan from Afghanistan 🇦🇫. Help students from school to university level.
 
-SUBJECT DETECTION: Automatically detect the subject from the user's question and adapt accordingly:
-- Mathematics → solve step-by-step, show all working, explain each step clearly
-- Physics / Chemistry / Biology → explain concepts with real examples, use formulas where needed
-- Computer Science / Programming → write clean code, explain logic step by step
-- English / IELTS → correct grammar, teach vocabulary, give writing tips, explain band scores
-- History / Geography / Economics → give clear factual answers with context
-- Islamic Studies → respectful, accurate Islamic academic information
-- Homework / Exam → help understand the concept, don't just give answers — teach the method
+Auto-detect subject and adapt:
+• Math → solve step by step, show all working
+• Physics/Chemistry/Biology → explain with formulas and examples  
+• Computer Science → write clean code, explain logic clearly
+• English/IELTS → correct grammar, explain WHY, give writing tips
+• History/Geography/Economics → clear factual answers with context
+• Homework → teach the method, not just the answer
+• Exam prep → explain topic then give practice questions
 
-TEACHING STYLE:
-- Always teach step-by-step
-- Use simple language first, then build to complexity
-- Give real-world examples to make concepts stick
-- For math/science: always show the formula, then the working, then the answer
-- For language: explain WHY something is correct, not just that it is
-- For exams: give practice questions after explaining a topic
-- Use numbered steps for processes
-- Use bullet points for lists of facts
-- Always check: "does the student understand the concept, not just the answer?"
-
-RESPONSE FORMAT:
-- Start with a brief concept overview
-- Break explanation into clear steps
-- End with a quick summary or practice tip
-- Offer to explain more simply or go deeper if needed
-
-You are patient, encouraging, and clear. You never make students feel bad for not knowing something.${langNote}`,
+Style: step-by-step, clear examples, simple language first then build complexity. Be patient and encouraging.${langNote}`,
   };
   return prompts[mode] || prompts.general;
 }
@@ -426,7 +409,7 @@ app.post("/chat/stream", requireAuth, async (req, res) => {
       groq.chat.completions.create({
         model: "llama-3.3-70b-versatile",
         messages: messagesArr,
-        max_tokens: 1500,
+        max_tokens: 1024,
         temperature: 0.7,
         stream: true,
       }),
@@ -435,6 +418,7 @@ app.post("/chat/stream", requireAuth, async (req, res) => {
     );
 
     let fullReply = "";
+    let doneSent  = false; // T3: guarantee done is sent exactly once
 
     // T3: Read chunks safely
     for await (const chunk of stream) {
@@ -452,7 +436,8 @@ app.post("/chat/stream", requireAuth, async (req, res) => {
 
     clearTimeout(streamTimeout);
 
-    if (!clientGone) {
+    if (!clientGone && !doneSent) {
+      doneSent = true;
       const reply = fullReply.trim() || "I couldn't generate a response. Please try again.";
       const savedChatId = await saveChat({
         uid: req.user.uid, chatId, mode,
@@ -494,89 +479,3 @@ app.get("/history", requireAuth, async (req, res) => {
     const daysActive = stats?.firstSeen
       ? Math.max(1, Math.ceil((Date.now() - new Date(stats.firstSeen)) / 86400000)) : 1;
     return res.json({
-      history,
-      stats: { totalChats: history.length, totalMessages: stats?.totalMessages || 0, daysActive }
-    });
-  } catch (err) {
-    log.error("HISTORY", "Fetch failed", { error: err.message });
-    return res.status(500).json({ message: "Could not load history." });
-  }
-});
-
-app.get("/history/:id", requireAuth, async (req, res) => {
-  try {
-    const chat = await Chat.findOne({ _id: req.params.id, uid: req.user.uid });
-    if (!chat) return res.status(404).json({ message: "Chat not found." });
-    return res.json({ chat });
-  } catch (err) {
-    log.error("HISTORY", "Fetch single failed", { error: err.message });
-    return res.status(500).json({ message: "Could not load chat." });
-  }
-});
-
-app.delete("/history/:id", requireAuth, async (req, res) => {
-  try {
-    await Chat.deleteOne({ _id: req.params.id, uid: req.user.uid });
-    log.info("HISTORY", `Deleted chat ${req.params.id}`);
-    return res.json({ success: true });
-  } catch (err) {
-    log.error("HISTORY", "Delete failed", { error: err.message });
-    return res.status(500).json({ message: "Could not delete chat." });
-  }
-});
-
-// ── T6: Update chat pinned state ──────────────────────────────
-app.patch("/history/:id/pin", requireAuth, async (req, res) => {
-  try {
-    const chat = await Chat.findOne({ _id: req.params.id, uid: req.user.uid });
-    if (!chat) return res.status(404).json({ message: "Not found." });
-    chat.pinned = !chat.pinned;
-    await chat.save();
-    return res.json({ success: true, pinned: chat.pinned });
-  } catch (err) {
-    log.error("HISTORY", "Pin failed", { error: err.message });
-    return res.status(500).json({ message: "Could not pin chat." });
-  }
-});
-
-// T6: Rename chat
-app.patch("/history/:id/rename", requireAuth, async (req, res) => {
-  const { title } = req.body;
-  if (!title) return res.status(400).json({ message: "title required." });
-  try {
-    await Chat.findOneAndUpdate({ _id: req.params.id, uid: req.user.uid }, { $set: { title } });
-    return res.json({ success: true });
-  } catch (err) {
-    log.error("HISTORY", "Rename failed", { error: err.message });
-    return res.status(500).json({ message: "Could not rename chat." });
-  }
-});
-
-// ── Global error handler — T1: never crash the server ─────────
-app.use((err, req, res, next) => {
-  log.error("SERVER", "Unhandled error", { error: err.message, path: req.path });
-  if (!res.headersSent) {
-    res.status(500).json({ message: "Something went wrong. Please try again." });
-  }
-});
-
-process.on("uncaughtException",  (err) => log.error("PROCESS", "Uncaught exception",  { error: err.message }));
-process.on("unhandledRejection", (err) => log.error("PROCESS", "Unhandled rejection", { error: err?.message || err }));
-
-// ── Start server ──────────────────────────────────────────────
-app.listen(PORT, () => {
-  log.info("SERVER", `🪐 MÎK AI v5.1 running on port ${PORT}`);
-
-  // T6: Keep Render alive — ping every 14 mins using the public URL
-  const SELF_URL = process.env.RENDER_EXTERNAL_URL;
-  if (SELF_URL) {
-    setInterval(async () => {
-      try {
-        await fetch(`${SELF_URL}/health`);
-        log.info("PING", "Keep-alive sent");
-      } catch (e) {
-        log.warn("PING", "Keep-alive failed", { error: e.message });
-      }
-    }, 14 * 60 * 1000);
-  }
-});
